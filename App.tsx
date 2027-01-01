@@ -2,27 +2,29 @@ import { NavigationContainer } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { Text } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import { useKeepAwake } from 'expo-keep-awake';
 import SleepScreen from './src/screens/SleepScreen';
 import AlarmaScreen from './src/screens/AlarmaScreen';
 
 const Tab = createBottomTabNavigator();
 
 export default function App() {
+  useKeepAwake(); // con la pantalla apagada las alarmas no sonarían
+
   return (
     <NavigationContainer>
       <StatusBar style="light" hidden />
       <Tab.Navigator
         screenOptions={{
           headerShown: false,
+          lazy: false, // las alarmas tienen que funcionar sin abrir su pestaña
           tabBarStyle: {
             backgroundColor: '#0a0a1a',
             borderTopColor: '#ffffff11',
-            paddingBottom: 10,
-            paddingTop: 8,
-            height: 68,
           },
           tabBarActiveTintColor: '#4FC3F7',
           tabBarInactiveTintColor: '#ffffff33',
+          tabBarIconStyle: { height: 26 },
           tabBarLabelStyle: { fontSize: 14, fontWeight: '500' },
         }}
       >

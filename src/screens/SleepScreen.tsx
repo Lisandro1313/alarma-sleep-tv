@@ -16,12 +16,12 @@ const OPCIONES_SLEEP = [
 ];
 
 const SONIDOS_AMBIENTE = [
-  { id: 'lluvia', label: 'Lluvia', emoji: '🌧️', uri: 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3' },
-  { id: 'oceano', label: 'Océano', emoji: '🌊', uri: 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-2.mp3' },
-  { id: 'bosque', label: 'Bosque', emoji: '🌿', uri: 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-3.mp3' },
-  { id: 'fuego', label: 'Chimenea', emoji: '🔥', uri: 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-4.mp3' },
-  { id: 'viento', label: 'Viento', emoji: '💨', uri: 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-5.mp3' },
-  { id: 'cafe', label: 'Café', emoji: '☕', uri: 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-6.mp3' },
+  { id: 'lluvia', label: 'Lluvia', emoji: '🌧️', archivo: require('../../assets/sonidos/lluvia.wav') },
+  { id: 'oceano', label: 'Océano', emoji: '🌊', archivo: require('../../assets/sonidos/oceano.wav') },
+  { id: 'bosque', label: 'Bosque', emoji: '🌿', archivo: require('../../assets/sonidos/bosque.wav') },
+  { id: 'fuego', label: 'Chimenea', emoji: '🔥', archivo: require('../../assets/sonidos/chimenea.wav') },
+  { id: 'viento', label: 'Viento', emoji: '💨', archivo: require('../../assets/sonidos/viento.wav') },
+  { id: 'blanco', label: 'Ruido blanco', emoji: '📻', archivo: require('../../assets/sonidos/blanco.wav') },
 ];
 
 export default function SleepScreen() {
@@ -30,10 +30,8 @@ export default function SleepScreen() {
   const [activo, setActivo] = useState(false);
   const [mostrarPantallaOscura, setMostrarPantallaOscura] = useState(false);
   const [sonidoActivo, setSonidoActivo] = useState<string | null>(null);
-  const [volumen, setVolumen] = useState(0.5);
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const fadeAnim = useRef(new Animated.Value(0)).current;
-  const soundRef = useRef<Audio.Sound | null>(null);
   const ambienteRef = useRef<Audio.Sound | null>(null);
 
   useEffect(() => {
@@ -44,7 +42,6 @@ export default function SleepScreen() {
     });
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current);
-      soundRef.current?.unloadAsync();
       ambienteRef.current?.unloadAsync();
     };
   }, []);
@@ -65,8 +62,8 @@ export default function SleepScreen() {
     setSonidoActivo(sonidoId);
     try {
       const { sound } = await Audio.Sound.createAsync(
-        { uri: s.uri },
-        { shouldPlay: true, isLooping: true, volume: volumen }
+        s.archivo,
+        { shouldPlay: true, isLooping: true, volume: 0.5 }
       );
       ambienteRef.current = sound;
     } catch {
@@ -76,18 +73,18 @@ export default function SleepScreen() {
 
   const iniciarSleep = (seg: number) => {
     if (intervalRef.current) clearInterval(intervalRef.current);
+    const fin = Date.now() + seg * 1000;
     setTiempoRestante(seg);
     setActivo(true);
     intervalRef.current = setInterval(() => {
-      setTiempoRestante(prev => {
-        if (prev === null || prev <= 1) {
-          clearInterval(intervalRef.current!);
-          setActivo(false);
-          activarPantallaOscura();
-          return null;
-        }
-        return prev - 1;
-      });
+      // Se calcula contra el reloj: el intervalo solo puede atrasarse
+      const resta = Math.ceil((fin - Date.now()) / 1000);
+      if (resta > 0) {
+        setTiempoRestante(resta);
+      } else {
+        cancelarSleep();
+        activarPantallaOscura();
+      }
     }, 1000);
   };
 
@@ -98,9 +95,8 @@ export default function SleepScreen() {
   };
 
   const activarPantallaOscura = async () => {
-    // Fade out del ambiente
-    await ambienteRef.current?.setVolumeAsync(0);
     await ambienteRef.current?.unloadAsync();
+    ambienteRef.current = null;
     setSonidoActivo(null);
     setMostrarPantallaOscura(true);
     Animated.timing(fadeAnim, { toValue: 1, duration: 3000, useNativeDriver: true }).start();
@@ -186,7 +182,7 @@ export default function SleepScreen() {
           <Text style={styles.pantallaOscuraSub}>Apagá la televisión</Text>
           <TouchableOpacity
             style={styles.pantallaOscuraBtn}
-            onPress={() => { setMostrarPantallaOscura(false); fadeAnim.setValue(0); soundRef.current?.unloadAsync(); }}
+            onPress={() => { setMostrarPantallaOscura(false); fadeAnim.setValue(0); }}
           >
             <Text style={styles.pantallaOscuraBtnText}>Continuar viendo</Text>
           </TouchableOpacity>

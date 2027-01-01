@@ -13,15 +13,14 @@ interface Alarma {
   minuto: number;
   activa: boolean;
   label: string;
-  sonidoUri: string;
   sonidoLabel: string;
   repeticion: 'unica' | 'diaria' | 'lunes-viernes' | 'fines-semana';
 }
 
 const SONIDOS = [
-  { label: '🔔 Clásica', uri: 'https://assets.mixkit.co/sfx/preview/mixkit-classic-alarm-995.mp3' },
-  { label: '🎵 Suave', uri: 'https://assets.mixkit.co/sfx/preview/mixkit-morning-clock-alarm-1003.mp3' },
-  { label: '📣 Fuerte', uri: 'https://assets.mixkit.co/sfx/preview/mixkit-alarm-digital-clock-beep-989.mp3' },
+  { label: '🔔 Clásica', archivo: require('../../assets/sonidos/alarma-clasica.wav') },
+  { label: '🎵 Suave', archivo: require('../../assets/sonidos/alarma-suave.wav') },
+  { label: '📣 Fuerte', archivo: require('../../assets/sonidos/alarma-fuerte.wav') },
 ];
 
 const LABELS_RAPIDOS = ['Medicación 💊', 'Doctor 🏥', 'Desayuno 🍳', 'Ejercicio 🏃', 'Trabajo 💼', 'Dormir 🛏️'];
@@ -49,7 +48,7 @@ export default function AlarmaScreen() {
   const soundRef = useRef<Audio.Sound | null>(null);
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const snoozeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const disparadasRef = useRef<Set<string>>(new Set());
+  const ultimoMinutoRef = useRef(new Date().getMinutes());
 
   useEffect(() => {
     AsyncStorage.getItem('alarmas_v2').then(raw => {
@@ -61,11 +60,11 @@ export default function AlarmaScreen() {
     };
   }, []);
 
-  // Revisar alarmas cada segundo
+  // Revisar las alarmas una vez por minuto, apenas cambia
   useEffect(() => {
+    if (ahora.getMinutes() === ultimoMinutoRef.current) return;
+    ultimoMinutoRef.current = ahora.getMinutes();
     const activas = alarmas.filter(a => a.activa);
-    const segundos = ahora.getSeconds();
-    if (segundos !== 0) return;
 
     const diaActual = ahora.getDay(); // 0=Dom, 1=Lun ... 6=Sab
 
@@ -81,9 +80,7 @@ export default function AlarmaScreen() {
         return false;
       })();
 
-      const key = `${a.id}-${ahora.toDateString()}-${a.hora}:${a.minuto}`;
-      if (debeDisparar && !disparadasRef.current.has(key)) {
-        disparadasRef.current.add(key);
+      if (debeDisparar) {
         disparar(a);
         // Si es única, desactivarla
         if (a.repeticion === 'unica') {
@@ -106,7 +103,6 @@ export default function AlarmaScreen() {
       minuto: minSelec,
       activa: true,
       label: labelInput.trim() || 'Alarma',
-      sonidoUri: sonido.uri,
       sonidoLabel: sonido.label,
       repeticion,
     };
@@ -126,6 +122,7 @@ export default function AlarmaScreen() {
   };
 
   const disparar = async (alarma: Alarma) => {
+    if (snoozeRef.current) clearTimeout(snoozeRef.current);
     setAlarmaDisparando(alarma);
     setSnoozeActivo(false);
     Animated.loop(
@@ -137,32 +134,36 @@ export default function AlarmaScreen() {
     try {
       await soundRef.current?.unloadAsync();
       const { sound } = await Audio.Sound.createAsync(
-        { uri: alarma.sonidoUri },
+        (SONIDOS.find(s => s.label === alarma.sonidoLabel) ?? SONIDOS[0]).archivo,
         { shouldPlay: true, isLooping: true, volume: 1 }
       );
       soundRef.current = sound;
     } catch {}
   };
 
-  const apagar = async () => {
+  const silenciar = async () => {
     pulseAnim.stopAnimation();
     pulseAnim.setValue(1);
-    await soundRef.current?.stopAsync();
-    await soundRef.current?.unloadAsync();
+    const sonido = soundRef.current;
     soundRef.current = null;
+    try { await sonido?.unloadAsync(); } catch {}
+  };
+
+  // Primero se cierra la pantalla: aunque falle el audio, la alarma se puede apagar
+  const apagar = async () => {
     if (snoozeRef.current) clearTimeout(snoozeRef.current);
     setAlarmaDisparando(null);
     setSnoozeActivo(false);
+    await silenciar();
   };
 
   const snooze = async () => {
-    await soundRef.current?.stopAsync();
-    pulseAnim.stopAnimation();
-    pulseAnim.setValue(1);
+    const alarma = alarmaDisparando;
     setSnoozeActivo(true);
-    snoozeRef.current = setTimeout(async () => {
-      if (alarmaDisparando) disparar(alarmaDisparando);
+    snoozeRef.current = setTimeout(() => {
+      if (alarma) disparar(alarma);
     }, SNOOZE_MINUTOS * 60 * 1000);
+    await silenciar();
   };
 
   const cancelarSnooze = async () => {
@@ -174,14 +175,18 @@ export default function AlarmaScreen() {
   const formatHora = (h: number, m: number) =>
     `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
 
-  const tiempoHasta = (h: number, m: number) => {
+  const tiempoHasta = ({ hora, minuto, repeticion: r }: Alarma) => {
     const now = new Date();
     const target = new Date();
-    target.setHours(h, m, 0, 0);
-    if (target <= now) target.setDate(target.getDate() + 1);
+    target.setHours(hora, minuto, 0, 0);
+    const finde = () => target.getDay() === 0 || target.getDay() === 6;
+    while (target <= now || (r === 'lunes-viernes' && finde()) || (r === 'fines-semana' && !finde())) {
+      target.setDate(target.getDate() + 1);
+    }
     const diff = Math.round((target.getTime() - now.getTime()) / 60000);
     const hrs = Math.floor(diff / 60);
     const min = diff % 60;
+    if (hrs >= 24) return `en ${Math.floor(hrs / 24)}d ${hrs % 24}h`;
     if (hrs > 0) return `en ${hrs}h ${min}min`;
     return `en ${min} min`;
   };
@@ -217,7 +222,7 @@ export default function AlarmaScreen() {
                   {formatHora(a.hora, a.minuto)}
                 </Text>
                 {a.activa && (
-                  <Text style={styles.alarmaEn}>{tiempoHasta(a.hora, a.minuto)}</Text>
+                  <Text style={styles.alarmaEn}>{tiempoHasta(a)}</Text>
                 )}
               </View>
               <Text style={styles.alarmaLabel}>{a.label}</Text>
