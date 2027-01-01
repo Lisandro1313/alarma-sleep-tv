@@ -1,4 +1,5 @@
-import { NavigationContainer } from '@react-navigation/native';
+import { useState } from 'react';
+import { DarkTheme, NavigationContainer } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { Text } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
@@ -10,9 +11,10 @@ const Tab = createBottomTabNavigator();
 
 export default function App() {
   useKeepAwake(); // con la pantalla apagada las alarmas no sonarían
+  const [alarmaSonando, setAlarmaSonando] = useState(false);
 
   return (
-    <NavigationContainer>
+    <NavigationContainer theme={DarkTheme}>
       <StatusBar style="light" hidden />
       <Tab.Navigator
         screenOptions={{
@@ -23,27 +25,29 @@ export default function App() {
             borderTopColor: '#ffffff11',
           },
           tabBarActiveTintColor: '#4FC3F7',
-          tabBarInactiveTintColor: '#ffffff33',
-          tabBarIconStyle: { height: 26 },
+          tabBarInactiveTintColor: '#ffffffaa',
+          tabBarIconStyle: { height: 24 },
           tabBarLabelStyle: { fontSize: 14, fontWeight: '500' },
         }}
       >
         <Tab.Screen
           name="Sleep"
-          component={SleepScreen}
           options={{
-            title: 'Sleep Timer',
-            tabBarIcon: ({ color }) => <Text style={{ fontSize: 26, color }}>🌙</Text>,
+            title: 'Dormir',
+            tabBarIcon: ({ color }) => <Text style={{ fontSize: 20, color }}>🌙</Text>,
           }}
-        />
+        >
+          {() => <SleepScreen alarmaSonando={alarmaSonando} />}
+        </Tab.Screen>
         <Tab.Screen
           name="Alarma"
-          component={AlarmaScreen}
           options={{
             title: 'Alarma',
-            tabBarIcon: ({ color }) => <Text style={{ fontSize: 26, color }}>⏰</Text>,
+            tabBarIcon: ({ color }) => <Text style={{ fontSize: 20, color }}>⏰</Text>,
           }}
-        />
+        >
+          {() => <AlarmaScreen onSonando={setAlarmaSonando} />}
+        </Tab.Screen>
       </Tab.Navigator>
     </NavigationContainer>
   );

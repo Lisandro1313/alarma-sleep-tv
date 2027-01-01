@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet,
-  Modal, Animated, ScrollView,
+  View, Text, StyleSheet, Modal, Animated, ScrollView,
 } from 'react-native';
 import { Audio } from 'expo-av';
+import Boton from '../components/Boton';
 import { useReloj } from '../hooks/useReloj';
+import { formatTiempo, segundosRestantes } from '../logica/tiempo';
 
 const OPCIONES_SLEEP = [
   { label: '15 min', segundos: 15 * 60 },
@@ -24,50 +25,61 @@ const SONIDOS_AMBIENTE = [
   { id: 'blanco', label: 'Ruido blanco', emoji: '📻', archivo: require('../../assets/sonidos/blanco.wav') },
 ];
 
-export default function SleepScreen() {
+type Props = { alarmaSonando: boolean };
+
+export default function SleepScreen({ alarmaSonando }: Props) {
   const { horas, minutos, segundos, fecha } = useReloj();
   const [tiempoRestante, setTiempoRestante] = useState<number | null>(null);
   const [activo, setActivo] = useState(false);
   const [mostrarPantallaOscura, setMostrarPantallaOscura] = useState(false);
+  const [errorSonido, setErrorSonido] = useState(false);
   const [sonidoActivo, setSonidoActivo] = useState<string | null>(null);
-    const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const ambienteRef = useRef<Audio.Sound | null>(null);
 
   useEffect(() => {
     Audio.setAudioModeAsync({
       allowsRecordingIOS: false,
-      staysActiveInBackground: true,
+      // En segundo plano el temporizador se frena: si el sonido siguiera, no se apagaría nunca
+      staysActiveInBackground: false,
       playsInSilentModeIOS: true,
-    });
+    }).catch(() => {});
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current);
       ambienteRef.current?.unloadAsync();
     };
   }, []);
 
-  const reproducirAmbiente = async (sonidoId: string) => {
-    const s = SONIDOS_AMBIENTE.find(s => s.id === sonidoId);
-    if (!s) return;
+  // Cada pedido lleva un número: si tocan dos sonidos seguidos, solo queda el último
+  const pedidoRef = useRef(0);
 
-    // Si ya está activo ese sonido, detenerlo
-    if (sonidoActivo === sonidoId) {
-      await ambienteRef.current?.unloadAsync();
-      ambienteRef.current = null;
-      setSonidoActivo(null);
-      return;
-    }
+  const detenerAmbiente = () => {
+    pedidoRef.current++;
+    ambienteRef.current?.unloadAsync().catch(() => {});
+    ambienteRef.current = null;
+    setSonidoActivo(null);
+  };
 
-    await ambienteRef.current?.unloadAsync();
-    setSonidoActivo(sonidoId);
+  const reproducirAmbiente = async (sonido: typeof SONIDOS_AMBIENTE[number]) => {
+    const estabaSonando = sonidoActivo === sonido.id;
+    detenerAmbiente();
+    if (estabaSonando) return;
+
+    const pedido = pedidoRef.current;
+    setErrorSonido(false);
+    setSonidoActivo(sonido.id);
     try {
       const { sound } = await Audio.Sound.createAsync(
-        s.archivo,
+        sonido.archivo,
         { shouldPlay: true, isLooping: true, volume: 0.5 }
       );
-      ambienteRef.current = sound;
+      if (pedido === pedidoRef.current) ambienteRef.current = sound;
+      else sound.unloadAsync();
     } catch {
+      if (pedido !== pedidoRef.current) return;
       setSonidoActivo(null);
+      setErrorSonido(true);
     }
   };
 
@@ -77,8 +89,7 @@ export default function SleepScreen() {
     setTiempoRestante(seg);
     setActivo(true);
     intervalRef.current = setInterval(() => {
-      // Se calcula contra el reloj: el intervalo solo puede atrasarse
-      const resta = Math.ceil((fin - Date.now()) / 1000);
+      const resta = segundosRestantes(fin, Date.now());
       if (resta > 0) {
         setTiempoRestante(resta);
       } else {
@@ -94,20 +105,15 @@ export default function SleepScreen() {
     setActivo(false);
   };
 
-  const activarPantallaOscura = async () => {
-    await ambienteRef.current?.unloadAsync();
-    ambienteRef.current = null;
-    setSonidoActivo(null);
+  const activarPantallaOscura = () => {
+    detenerAmbiente();
     setMostrarPantallaOscura(true);
     Animated.timing(fadeAnim, { toValue: 1, duration: 3000, useNativeDriver: true }).start();
   };
 
-  const formatTiempo = (seg: number) => {
-    const h = Math.floor(seg / 3600);
-    const m = Math.floor((seg % 3600) / 60);
-    const s = seg % 60;
-    if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-    return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+  const cerrarPantallaOscura = () => {
+    setMostrarPantallaOscura(false);
+    fadeAnim.setValue(0);
   };
 
   return (
@@ -128,10 +134,12 @@ export default function SleepScreen() {
       <Text style={styles.subtitulo}>Elegí un sonido relajante</Text>
       <View style={styles.sonidosGrid}>
         {SONIDOS_AMBIENTE.map(s => (
-          <TouchableOpacity
+          <Boton
             key={s.id}
             style={[styles.sonidoBtn, sonidoActivo === s.id && styles.sonidoBtnActivo]}
-            onPress={() => reproducirAmbiente(s.id)}
+            onPress={() => reproducirAmbiente(s)}
+            aria-pressed={sonidoActivo === s.id}
+            accessibilityState={{ selected: sonidoActivo === s.id }}
           >
             <Text style={styles.sonidoEmoji}>{s.emoji}</Text>
             <Text style={[styles.sonidoLabel, sonidoActivo === s.id && styles.sonidoLabelActivo]}>
@@ -140,52 +148,64 @@ export default function SleepScreen() {
             {sonidoActivo === s.id && (
               <View style={styles.sonidoActivoIndicator} />
             )}
-          </TouchableOpacity>
+          </Boton>
         ))}
       </View>
+
+      {errorSonido && (
+        <Text style={styles.error} accessibilityRole="alert">No se pudo reproducir el sonido.</Text>
+      )}
 
       <View style={styles.divider} />
 
       {/* Sleep timer */}
-      <Text style={styles.titulo}>⏾  Sleep Timer</Text>
-      <Text style={styles.subtitulo}>¿En cuánto tiempo apagás la tele?</Text>
+      <Text style={styles.titulo}>Temporizador</Text>
+      <Text style={styles.subtitulo}>
+        Al terminar corta el sonido y deja la pantalla en negro. La tele la apagás vos.
+      </Text>
 
       {!activo ? (
         <View style={styles.opcionesGrid}>
           {OPCIONES_SLEEP.map(op => (
-            <TouchableOpacity
+            <Boton
               key={op.segundos}
               style={styles.opcionBtn}
               onPress={() => iniciarSleep(op.segundos)}
             >
               <Text style={styles.opcionTexto}>{op.label}</Text>
-            </TouchableOpacity>
+            </Boton>
           ))}
         </View>
       ) : (
         <View style={styles.cuentaRegresivaContainer}>
-          <Text style={styles.cuentaRegreLabel}>Apagando en</Text>
+          <Text style={styles.cuentaRegreLabel}>Falta</Text>
           <Text style={styles.cuentaRegresiva}>
             {tiempoRestante !== null ? formatTiempo(tiempoRestante) : '--:--'}
           </Text>
-          <TouchableOpacity style={styles.cancelarBtn} onPress={cancelarSleep}>
+          <Boton style={styles.cancelarBtn} onPress={cancelarSleep}>
             <Text style={styles.cancelarText}>✕  Cancelar</Text>
-          </TouchableOpacity>
+          </Boton>
         </View>
       )}
 
       {/* Pantalla oscura */}
-      <Modal visible={mostrarPantallaOscura} animationType="none" statusBarTranslucent>
+      <Modal
+        visible={mostrarPantallaOscura && !alarmaSonando} // la alarma necesita el lugar
+        animationType="none"
+        statusBarTranslucent
+        supportedOrientations={['landscape', 'portrait']}
+        onRequestClose={cerrarPantallaOscura}
+      >
         <Animated.View style={[styles.pantallaOscura, { opacity: fadeAnim }]}>
           <Text style={styles.pantallaOscuraTitulo}>🌙</Text>
           <Text style={styles.pantallaOscuraTexto}>Hora de dormir</Text>
           <Text style={styles.pantallaOscuraSub}>Apagá la televisión</Text>
-          <TouchableOpacity
+          <Boton
             style={styles.pantallaOscuraBtn}
-            onPress={() => { setMostrarPantallaOscura(false); fadeAnim.setValue(0); }}
+            onPress={cerrarPantallaOscura}
           >
             <Text style={styles.pantallaOscuraBtnText}>Continuar viendo</Text>
-          </TouchableOpacity>
+          </Boton>
         </Animated.View>
       </Modal>
     </ScrollView>
@@ -196,11 +216,12 @@ const styles = StyleSheet.create({
   scroll: { flex: 1, backgroundColor: '#050510' },
   container: { alignItems: 'center', justifyContent: 'center', padding: 40, paddingBottom: 60 },
   relojGrande: { fontSize: 110, fontWeight: '100', color: '#ffffff', letterSpacing: 8, lineHeight: 120 },
-  segundosText: { fontSize: 36, color: '#ffffff44', marginTop: -10 },
-  fecha: { fontSize: 22, color: '#ffffff66', marginTop: 8, textTransform: 'capitalize' },
+  segundosText: { fontSize: 36, color: '#ffffffaa', marginTop: -10 },
+  fecha: { fontSize: 22, color: '#ffffffaa', marginTop: 8, textAlign: 'center' },
   divider: { width: 80, height: 1, backgroundColor: '#ffffff22', marginVertical: 32 },
   titulo: { fontSize: 28, color: '#fff', fontWeight: '300', marginBottom: 8 },
-  subtitulo: { fontSize: 16, color: '#ffffff66', marginBottom: 24 },
+  subtitulo: { fontSize: 16, color: '#ffffffaa', marginBottom: 24, textAlign: 'center' },
+  error: { color: '#FF8A80', fontSize: 15, marginTop: 16 },
 
   sonidosGrid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 14, maxWidth: 500 },
   sonidoBtn: {
@@ -209,7 +230,7 @@ const styles = StyleSheet.create({
   },
   sonidoBtnActivo: { backgroundColor: '#4FC3F722', borderColor: '#4FC3F7' },
   sonidoEmoji: { fontSize: 32, marginBottom: 6 },
-  sonidoLabel: { color: '#ffffff88', fontSize: 14 },
+  sonidoLabel: { color: '#ffffffaa', fontSize: 14 },
   sonidoLabelActivo: { color: '#4FC3F7', fontWeight: '700' },
   sonidoActivoIndicator: {
     width: 6, height: 6, borderRadius: 3,
@@ -223,20 +244,20 @@ const styles = StyleSheet.create({
   },
   opcionTexto: { color: '#fff', fontSize: 22, fontWeight: '300' },
   cuentaRegresivaContainer: { alignItems: 'center' },
-  cuentaRegreLabel: { fontSize: 22, color: '#ffffff66', marginBottom: 8 },
+  cuentaRegreLabel: { fontSize: 22, color: '#ffffffaa', marginBottom: 8 },
   cuentaRegresiva: { fontSize: 80, fontWeight: '100', color: '#4FC3F7', letterSpacing: 4 },
   cancelarBtn: {
     marginTop: 32, paddingHorizontal: 40, paddingVertical: 16,
     backgroundColor: '#ffffff11', borderRadius: 40, borderWidth: 1, borderColor: '#ffffff33',
   },
-  cancelarText: { color: '#ffffff88', fontSize: 20 },
+  cancelarText: { color: '#ffffffaa', fontSize: 20 },
   pantallaOscura: { flex: 1, backgroundColor: '#000', alignItems: 'center', justifyContent: 'center' },
   pantallaOscuraTitulo: { fontSize: 80, marginBottom: 16 },
   pantallaOscuraTexto: { fontSize: 52, color: '#ffffff', fontWeight: '100', marginBottom: 12 },
-  pantallaOscuraSub: { fontSize: 28, color: '#ffffff44', marginBottom: 60 },
+  pantallaOscuraSub: { fontSize: 28, color: '#ffffffaa', marginBottom: 60 },
   pantallaOscuraBtn: {
     paddingHorizontal: 40, paddingVertical: 16,
     backgroundColor: '#ffffff11', borderRadius: 40, borderWidth: 1, borderColor: '#ffffff22',
   },
-  pantallaOscuraBtnText: { color: '#ffffff66', fontSize: 20 },
+  pantallaOscuraBtnText: { color: '#ffffffaa', fontSize: 20 },
 });

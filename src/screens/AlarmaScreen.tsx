@@ -1,21 +1,16 @@
-import React, { useState, useEffect, useRef } from 'react';
-import {
-  View, Text, TouchableOpacity, StyleSheet,
-  ScrollView, Modal, Animated, TextInput,
-} from 'react-native';
+import { useState, useEffect, useRef } from 'react';
+import { View, Text, StyleSheet, ScrollView, Modal, Animated, TextInput } from 'react-native';
 import { Audio } from 'expo-av';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import Boton from '../components/Boton';
 import { useReloj } from '../hooks/useReloj';
+import {
+  type Alarma, type Perdida, formatHora, leerAlarmas, revisar, textoFalta,
+} from '../logica/alarmas';
+import { formatTiempo, segundosRestantes } from '../logica/tiempo';
 
-interface Alarma {
-  id: string;
-  hora: number;
-  minuto: number;
-  activa: boolean;
-  label: string;
-  sonidoLabel: string;
-  repeticion: 'unica' | 'diaria' | 'lunes-viernes' | 'fines-semana';
-}
+const CLAVE = 'alarmas_v2';
+const SNOOZE_MINUTOS = 5;
 
 const SONIDOS = [
   { label: '🔔 Clásica', archivo: require('../../assets/sonidos/alarma-clasica.wav') },
@@ -32,164 +27,127 @@ const REPETICIONES = [
   { key: 'fines-semana', label: 'Sáb - Dom' },
 ] as const;
 
-const SNOOZE_MINUTOS = 5;
+const dos = (n: number) => String(n).padStart(2, '0');
 
-export default function AlarmaScreen() {
+type Props = { onSonando: (suena: boolean) => void };
+
+export default function AlarmaScreen({ onSonando }: Props) {
   const { ahora, horas, minutos } = useReloj();
   const [alarmas, setAlarmas] = useState<Alarma[]>([]);
+  const [cargado, setCargado] = useState(false);
+  const [errorGuardar, setErrorGuardar] = useState(false);
+  const [perdidas, setPerdidas] = useState<Perdida[]>([]);
+
   const [modalVisible, setModalVisible] = useState(false);
   const [horaSelec, setHoraSelec] = useState(7);
   const [minSelec, setMinSelec] = useState(0);
   const [sonidoIdx, setSonidoIdx] = useState(0);
   const [labelInput, setLabelInput] = useState('');
   const [repeticion, setRepeticion] = useState<Alarma['repeticion']>('diaria');
-  const [alarmaDisparando, setAlarmaDisparando] = useState<Alarma | null>(null);
-  const [snoozeActivo, setSnoozeActivo] = useState(false);
-  const soundRef = useRef<Audio.Sound | null>(null);
+
+  // Es una fila: si dos alarmas coinciden, suena la primera y al apagarla sigue la otra
+  const [cola, setCola] = useState<Alarma[]>([]);
+  const [pospuestas, setPospuestas] = useState<{ alarma: Alarma; hasta: number }[]>([]);
+  const [sinSonido, setSinSonido] = useState(false);
   const pulseAnim = useRef(new Animated.Value(1)).current;
-  const snoozeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const ultimoMinutoRef = useRef(new Date().getMinutes());
+
+  const sonando: Alarma | undefined = cola[0];
+  const pospuesta = sonando ? undefined : pospuestas[0];
 
   useEffect(() => {
-    AsyncStorage.getItem('alarmas_v2').then(raw => {
-      if (raw) setAlarmas(JSON.parse(raw));
-    });
-    return () => {
-      soundRef.current?.unloadAsync();
-      if (snoozeRef.current) clearTimeout(snoozeRef.current);
-    };
+    AsyncStorage.getItem(CLAVE)
+      .then(texto => setAlarmas(leerAlarmas(texto, new Date())))
+      .catch(() => {})
+      .finally(() => setCargado(true));
   }, []);
 
-  // Revisar las alarmas una vez por minuto, apenas cambia
+  // Se revisa en cada segundo del reloj y al volver a la app
   useEffect(() => {
-    if (ahora.getMinutes() === ultimoMinutoRef.current) return;
-    ultimoMinutoRef.current = ahora.getMinutes();
-    const activas = alarmas.filter(a => a.activa);
+    if (!cargado) return;
+    const r = revisar(alarmas, ahora);
+    if (r.alarmas !== alarmas) guardar(r.alarmas);
+    if (r.perdidas.length) setPerdidas(p => [...p, ...r.perdidas]);
 
-    const diaActual = ahora.getDay(); // 0=Dom, 1=Lun ... 6=Sab
+    const vencidas = pospuestas.filter(p => p.hasta <= ahora.getTime());
+    if (vencidas.length) setPospuestas(pospuestas.filter(p => !vencidas.includes(p)));
 
-    for (const a of activas) {
-      if (a.hora !== ahora.getHours() || a.minuto !== ahora.getMinutes()) continue;
-
-      // Verificar repetición
-      const debeDisparar = (() => {
-        if (a.repeticion === 'diaria') return true;
-        if (a.repeticion === 'unica') return true;
-        if (a.repeticion === 'lunes-viernes') return diaActual >= 1 && diaActual <= 5;
-        if (a.repeticion === 'fines-semana') return diaActual === 0 || diaActual === 6;
-        return false;
-      })();
-
-      if (debeDisparar) {
-        disparar(a);
-        // Si es única, desactivarla
-        if (a.repeticion === 'unica') {
-          guardar(alarmas.map(x => x.id === a.id ? { ...x, activa: false } : x));
-        }
-      }
+    const nuevas = [...vencidas.map(p => p.alarma), ...r.sonar];
+    if (nuevas.length) {
+      setModalVisible(false);
+      setCola(c => [...c, ...nuevas.filter(n => !c.some(x => x.id === n.id))]);
     }
-  }, [ahora]);
+  }, [ahora, cargado]);
 
-  const guardar = async (nuevas: Alarma[]) => {
+  // El sonido depende de qué alarma está primera: al cambiar o apagarse, se corta solo
+  useEffect(() => {
+    onSonando(!!sonando);
+    if (!sonando) return;
+    let vigente = true;
+    let sonido: Audio.Sound | undefined;
+    setSinSonido(false);
+
+    const { archivo } = SONIDOS.find(s => s.label === sonando.sonidoLabel) ?? SONIDOS[0];
+    Audio.Sound.createAsync(archivo, { shouldPlay: true, isLooping: true, volume: 1 })
+      .then(r => {
+        if (vigente) sonido = r.sound;
+        else r.sound.unloadAsync(); // la apagaron mientras cargaba
+      })
+      .catch(() => { if (vigente) setSinSonido(true); });
+
+    const pulso = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, { toValue: 1.12, duration: 350, useNativeDriver: true }),
+        Animated.timing(pulseAnim, { toValue: 1, duration: 350, useNativeDriver: true }),
+      ])
+    );
+    pulso.start();
+
+    return () => {
+      vigente = false;
+      pulso.stop();
+      sonido?.unloadAsync().catch(() => {});
+    };
+  }, [sonando?.id]);
+
+  const guardar = (nuevas: Alarma[]) => {
     setAlarmas(nuevas);
-    await AsyncStorage.setItem('alarmas_v2', JSON.stringify(nuevas));
+    AsyncStorage.setItem(CLAVE, JSON.stringify(nuevas))
+      .then(() => setErrorGuardar(false))
+      .catch(() => setErrorGuardar(true));
   };
 
-  const agregarAlarma = async () => {
-    const sonido = SONIDOS[sonidoIdx];
-    const nueva: Alarma = {
+  const agregarAlarma = () => {
+    guardar([...alarmas, {
       id: Date.now().toString(),
       hora: horaSelec,
       minuto: minSelec,
       activa: true,
       label: labelInput.trim() || 'Alarma',
-      sonidoLabel: sonido.label,
+      sonidoLabel: SONIDOS[sonidoIdx].label,
       repeticion,
-    };
-    await guardar([...alarmas, nueva]);
+      desde: Date.now(),
+    }]);
     setModalVisible(false);
     setLabelInput('');
     setRepeticion('diaria');
     setSonidoIdx(0);
   };
 
-  const toggleAlarma = async (id: string) => {
-    await guardar(alarmas.map(a => a.id === id ? { ...a, activa: !a.activa } : a));
+  const toggleAlarma = (id: string) => {
+    guardar(alarmas.map(a => a.id === id ? { ...a, activa: !a.activa, desde: Date.now() } : a));
   };
 
-  const eliminarAlarma = async (id: string) => {
-    await guardar(alarmas.filter(a => a.id !== id));
+  const eliminarAlarma = (id: string) => guardar(alarmas.filter(a => a.id !== id));
+
+  const apagar = () => setCola(c => c.slice(1));
+
+  const snooze = () => {
+    if (!sonando) return;
+    setPospuestas(p => [...p, { alarma: sonando, hasta: Date.now() + SNOOZE_MINUTOS * 60 * 1000 }]);
+    apagar();
   };
 
-  const disparar = async (alarma: Alarma) => {
-    if (snoozeRef.current) clearTimeout(snoozeRef.current);
-    setAlarmaDisparando(alarma);
-    setSnoozeActivo(false);
-    Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulseAnim, { toValue: 1.12, duration: 350, useNativeDriver: true }),
-        Animated.timing(pulseAnim, { toValue: 1, duration: 350, useNativeDriver: true }),
-      ])
-    ).start();
-    try {
-      await soundRef.current?.unloadAsync();
-      const { sound } = await Audio.Sound.createAsync(
-        (SONIDOS.find(s => s.label === alarma.sonidoLabel) ?? SONIDOS[0]).archivo,
-        { shouldPlay: true, isLooping: true, volume: 1 }
-      );
-      soundRef.current = sound;
-    } catch {}
-  };
-
-  const silenciar = async () => {
-    pulseAnim.stopAnimation();
-    pulseAnim.setValue(1);
-    const sonido = soundRef.current;
-    soundRef.current = null;
-    try { await sonido?.unloadAsync(); } catch {}
-  };
-
-  // Primero se cierra la pantalla: aunque falle el audio, la alarma se puede apagar
-  const apagar = async () => {
-    if (snoozeRef.current) clearTimeout(snoozeRef.current);
-    setAlarmaDisparando(null);
-    setSnoozeActivo(false);
-    await silenciar();
-  };
-
-  const snooze = async () => {
-    const alarma = alarmaDisparando;
-    setSnoozeActivo(true);
-    snoozeRef.current = setTimeout(() => {
-      if (alarma) disparar(alarma);
-    }, SNOOZE_MINUTOS * 60 * 1000);
-    await silenciar();
-  };
-
-  const cancelarSnooze = async () => {
-    if (snoozeRef.current) clearTimeout(snoozeRef.current);
-    setSnoozeActivo(false);
-    setAlarmaDisparando(null);
-  };
-
-  const formatHora = (h: number, m: number) =>
-    `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
-
-  const tiempoHasta = ({ hora, minuto, repeticion: r }: Alarma) => {
-    const now = new Date();
-    const target = new Date();
-    target.setHours(hora, minuto, 0, 0);
-    const finde = () => target.getDay() === 0 || target.getDay() === 6;
-    while (target <= now || (r === 'lunes-viernes' && finde()) || (r === 'fines-semana' && !finde())) {
-      target.setDate(target.getDate() + 1);
-    }
-    const diff = Math.round((target.getTime() - now.getTime()) / 60000);
-    const hrs = Math.floor(diff / 60);
-    const min = diff % 60;
-    if (hrs >= 24) return `en ${Math.floor(hrs / 24)}d ${hrs % 24}h`;
-    if (hrs > 0) return `en ${hrs}h ${min}min`;
-    return `en ${min} min`;
-  };
+  const cancelarSnooze = () => setPospuestas(p => p.slice(1));
 
   const labelRepeticion = (r: Alarma['repeticion']) =>
     REPETICIONES.find(x => x.key === r)?.label ?? '';
@@ -199,15 +157,38 @@ export default function AlarmaScreen() {
       {/* Hora actual */}
       <Text style={styles.horaActual}>{horas}:{minutos}</Text>
 
-      <TouchableOpacity
+      <Boton
         style={styles.btnAgregar}
         onPress={() => { setHoraSelec(7); setMinSelec(0); setModalVisible(true); }}
       >
         <Text style={styles.btnAgregarText}>＋  Nueva alarma</Text>
-      </TouchableOpacity>
+      </Boton>
+
+      <Text style={styles.aviso}>
+        Suenan solo con esta app abierta en pantalla. Para algo importante, como un remedio,
+        usá también el despertador del teléfono.
+      </Text>
 
       <ScrollView style={styles.lista} contentContainerStyle={{ gap: 12, paddingBottom: 40 }}>
-        {alarmas.length === 0 && (
+        {perdidas.map(p => (
+          <View key={`${p.id}-${p.cuando}`} style={styles.perdida} accessibilityRole="alert">
+            <Text style={styles.perdidaTexto}>
+              No sonó: {p.label}, {new Date(p.cuando).toLocaleString('es-AR', {
+                weekday: 'long', day: 'numeric', month: 'numeric',
+                hour: '2-digit', minute: '2-digit', hour12: false,
+              })}. La app no estaba abierta.
+            </Text>
+            <Boton style={styles.perdidaBtn} onPress={() => setPerdidas(l => l.filter(x => x !== p))}>
+              <Text style={styles.perdidaBtnTexto}>Entendido</Text>
+            </Boton>
+          </View>
+        ))}
+        {errorGuardar && (
+          <Text style={styles.error} accessibilityRole="alert">
+            No se pudo guardar: los cambios se pierden al cerrar la app.
+          </Text>
+        )}
+        {cargado && alarmas.length === 0 && (
           <View style={styles.vacio}>
             <Text style={styles.vacioEmoji}>⏰</Text>
             <Text style={styles.vacioTexto}>No hay alarmas configuradas</Text>
@@ -222,7 +203,7 @@ export default function AlarmaScreen() {
                   {formatHora(a.hora, a.minuto)}
                 </Text>
                 {a.activa && (
-                  <Text style={styles.alarmaEn}>{tiempoHasta(a)}</Text>
+                  <Text style={styles.alarmaEn}>{textoFalta(a, ahora)}</Text>
                 )}
               </View>
               <Text style={styles.alarmaLabel}>{a.label}</Text>
@@ -231,24 +212,38 @@ export default function AlarmaScreen() {
               </Text>
             </View>
             <View style={styles.alarmaAcciones}>
-              <TouchableOpacity
+              <Boton
                 style={[styles.toggleBtn, a.activa && styles.toggleBtnActivo]}
                 onPress={() => toggleAlarma(a.id)}
+                accessibilityRole="switch"
+                accessibilityState={{ checked: a.activa }}
+                aria-checked={a.activa}
+                accessibilityLabel={`${a.label}, ${formatHora(a.hora, a.minuto)}`}
               >
                 <Text style={[styles.toggleBtnText, a.activa && styles.toggleBtnTextActivo]}>
                   {a.activa ? 'ON' : 'OFF'}
                 </Text>
-              </TouchableOpacity>
-              <TouchableOpacity onPress={() => eliminarAlarma(a.id)}>
+              </Boton>
+              <Boton
+                style={styles.iconoBtn}
+                onPress={() => eliminarAlarma(a.id)}
+                accessibilityLabel={`Eliminar ${a.label}, ${formatHora(a.hora, a.minuto)}`}
+              >
                 <Text style={styles.eliminarBtn}>🗑</Text>
-              </TouchableOpacity>
+              </Boton>
             </View>
           </View>
         ))}
       </ScrollView>
 
       {/* Modal nueva alarma */}
-      <Modal visible={modalVisible} animationType="slide" transparent>
+      <Modal
+        visible={modalVisible}
+        animationType="slide"
+        transparent
+        supportedOrientations={['landscape', 'portrait']}
+        onRequestClose={() => setModalVisible(false)}
+      >
         <View style={styles.modalOverlay}>
           <ScrollView contentContainerStyle={styles.modalScroll}>
             <View style={styles.modalCard}>
@@ -257,23 +252,23 @@ export default function AlarmaScreen() {
               {/* Selector hora */}
               <View style={styles.selectorRow}>
                 <View style={styles.selectorCol}>
-                  <TouchableOpacity onPress={() => setHoraSelec(h => (h + 1) % 24)}>
+                  <Boton onPress={() => setHoraSelec(h => (h + 1) % 24)} accessibilityLabel="Una hora más">
                     <Text style={styles.selectorArrow}>▲</Text>
-                  </TouchableOpacity>
-                  <Text style={styles.selectorValor}>{horaSelec.toString().padStart(2, '0')}</Text>
-                  <TouchableOpacity onPress={() => setHoraSelec(h => (h - 1 + 24) % 24)}>
+                  </Boton>
+                  <Text style={styles.selectorValor}>{dos(horaSelec)}</Text>
+                  <Boton onPress={() => setHoraSelec(h => (h + 23) % 24)} accessibilityLabel="Una hora menos">
                     <Text style={styles.selectorArrow}>▼</Text>
-                  </TouchableOpacity>
+                  </Boton>
                 </View>
                 <Text style={styles.selectorDos}>:</Text>
                 <View style={styles.selectorCol}>
-                  <TouchableOpacity onPress={() => setMinSelec(m => (m + 5) % 60)}>
+                  <Boton onPress={() => setMinSelec(m => (m + 5) % 60)} accessibilityLabel="Cinco minutos más">
                     <Text style={styles.selectorArrow}>▲</Text>
-                  </TouchableOpacity>
-                  <Text style={styles.selectorValor}>{minSelec.toString().padStart(2, '0')}</Text>
-                  <TouchableOpacity onPress={() => setMinSelec(m => (m - 5 + 60) % 60)}>
+                  </Boton>
+                  <Text style={styles.selectorValor}>{dos(minSelec)}</Text>
+                  <Boton onPress={() => setMinSelec(m => (m + 55) % 60)} accessibilityLabel="Cinco minutos menos">
                     <Text style={styles.selectorArrow}>▼</Text>
-                  </TouchableOpacity>
+                  </Boton>
                 </View>
               </View>
 
@@ -281,15 +276,17 @@ export default function AlarmaScreen() {
               <Text style={styles.secLabel}>Etiqueta</Text>
               <View style={styles.labelsRapidos}>
                 {LABELS_RAPIDOS.map(lbl => (
-                  <TouchableOpacity
+                  <Boton
                     key={lbl}
                     style={[styles.labelChip, labelInput === lbl && styles.labelChipActivo]}
                     onPress={() => setLabelInput(lbl)}
+                    aria-pressed={labelInput === lbl}
+                    accessibilityState={{ selected: labelInput === lbl }}
                   >
                     <Text style={[styles.labelChipText, labelInput === lbl && styles.labelChipTextActivo]}>
                       {lbl}
                     </Text>
-                  </TouchableOpacity>
+                  </Boton>
                 ))}
               </View>
               <TextInput
@@ -297,7 +294,8 @@ export default function AlarmaScreen() {
                 value={labelInput}
                 onChangeText={setLabelInput}
                 placeholder="O escribí tu propia etiqueta..."
-                placeholderTextColor="#ffffff33"
+                placeholderTextColor="#ffffff99"
+                accessibilityLabel="Etiqueta"
                 maxLength={30}
               />
 
@@ -305,15 +303,17 @@ export default function AlarmaScreen() {
               <Text style={styles.secLabel}>Repetición</Text>
               <View style={styles.repeticionRow}>
                 {REPETICIONES.map(r => (
-                  <TouchableOpacity
+                  <Boton
                     key={r.key}
                     style={[styles.repBtn, repeticion === r.key && styles.repBtnActivo]}
                     onPress={() => setRepeticion(r.key)}
+                    aria-pressed={repeticion === r.key}
+                    accessibilityState={{ selected: repeticion === r.key }}
                   >
                     <Text style={[styles.repBtnText, repeticion === r.key && styles.repBtnTextActivo]}>
                       {r.label}
                     </Text>
-                  </TouchableOpacity>
+                  </Boton>
                 ))}
               </View>
 
@@ -321,68 +321,76 @@ export default function AlarmaScreen() {
               <Text style={styles.secLabel}>Sonido</Text>
               <View style={styles.sonidosRow}>
                 {SONIDOS.map((s, i) => (
-                  <TouchableOpacity
+                  <Boton
                     key={i}
                     style={[styles.sonidoBtn, sonidoIdx === i && styles.sonidoBtnActivo]}
                     onPress={() => setSonidoIdx(i)}
+                    aria-pressed={sonidoIdx === i}
+                    accessibilityState={{ selected: sonidoIdx === i }}
                   >
                     <Text style={[styles.sonidoBtnText, sonidoIdx === i && styles.sonidoBtnTextActivo]}>
                       {s.label}
                     </Text>
-                  </TouchableOpacity>
+                  </Boton>
                 ))}
               </View>
 
               <View style={styles.modalBotones}>
-                <TouchableOpacity
+                <Boton
                   style={styles.modalBtnCancelar}
                   onPress={() => { setModalVisible(false); setLabelInput(''); }}
                 >
                   <Text style={styles.modalBtnCancelarText}>Cancelar</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.modalBtnGuardar} onPress={agregarAlarma}>
+                </Boton>
+                <Boton style={styles.modalBtnGuardar} onPress={agregarAlarma}>
                   <Text style={styles.modalBtnGuardarText}>Guardar</Text>
-                </TouchableOpacity>
+                </Boton>
               </View>
             </View>
           </ScrollView>
         </View>
       </Modal>
 
-      {/* Alarma sonando */}
-      <Modal visible={!!alarmaDisparando} animationType="fade" statusBarTranslucent>
-        <View style={styles.alarmaDisparando}>
-          {!snoozeActivo ? (
+      {/* Alarma sonando o pospuesta */}
+      <Modal
+        visible={!!sonando || !!pospuesta}
+        animationType="fade"
+        statusBarTranslucent
+        supportedOrientations={['landscape', 'portrait']}
+        onRequestClose={() => {}} // "atrás" no la apaga sin querer
+      >
+        <ScrollView style={styles.fondo} contentContainerStyle={styles.alarmaDisparando}>
+          {sonando && (
             <>
               <Animated.Text style={[styles.alarmaDisparandoEmoji, { transform: [{ scale: pulseAnim }] }]}>
                 ⏰
               </Animated.Text>
-              <Text style={styles.alarmaDisparandoHora}>
-                {alarmaDisparando ? formatHora(alarmaDisparando.hora, alarmaDisparando.minuto) : ''}
-              </Text>
-              <Text style={styles.alarmaDisparandoLabel}>
-                {alarmaDisparando?.label || '¡Es la hora!'}
-              </Text>
+              <Text style={styles.alarmaDisparandoHora}>{formatHora(sonando.hora, sonando.minuto)}</Text>
+              <Text style={styles.alarmaDisparandoLabel} accessibilityRole="alert">{sonando.label}</Text>
+              {sinSonido && <Text style={styles.error}>No se pudo reproducir el sonido.</Text>}
               <View style={styles.alarmaButtons}>
-                <TouchableOpacity style={styles.snoozeBtn} onPress={snooze}>
-                  <Text style={styles.snoozeBtnText}>😴 Snooze {SNOOZE_MINUTOS} min</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.apagarBtn} onPress={apagar}>
+                <Boton style={styles.snoozeBtn} onPress={snooze}>
+                  <Text style={styles.snoozeBtnText}>😴 Posponer {SNOOZE_MINUTOS} min</Text>
+                </Boton>
+                <Boton style={styles.apagarBtn} onPress={apagar}>
                   <Text style={styles.apagarBtnText}>Apagar</Text>
-                </TouchableOpacity>
+                </Boton>
               </View>
             </>
-          ) : (
+          )}
+          {pospuesta && (
             <>
               <Text style={styles.snoozeEmoji}>😴</Text>
-              <Text style={styles.snoozeTexto}>Snooze activado</Text>
-              <Text style={styles.snoozeSub}>Suena en {SNOOZE_MINUTOS} minutos</Text>
-              <TouchableOpacity style={styles.cancelarSnoozeBtn} onPress={cancelarSnooze}>
-                <Text style={styles.cancelarSnoozeBtnText}>Cancelar snooze</Text>
-              </TouchableOpacity>
+              <Text style={styles.snoozeTexto}>{pospuesta.alarma.label}</Text>
+              <Text style={styles.snoozeSub}>
+                Vuelve a sonar en {formatTiempo(segundosRestantes(pospuesta.hasta, ahora.getTime()))}
+              </Text>
+              <Boton style={styles.cancelarSnoozeBtn} onPress={cancelarSnooze}>
+                <Text style={styles.cancelarSnoozeBtnText}>Apagar del todo</Text>
+              </Boton>
             </>
           )}
-        </View>
+        </ScrollView>
       </Modal>
     </View>
   );
@@ -403,31 +411,42 @@ const styles = StyleSheet.create({
   lista: { flex: 1 },
   vacio: { alignItems: 'center', paddingVertical: 60 },
   vacioEmoji: { fontSize: 60, marginBottom: 16 },
-  vacioTexto: { color: '#ffffff44', fontSize: 20 },
-  vacioSub: { color: '#ffffff22', fontSize: 14, marginTop: 8 },
+  vacioTexto: { color: '#ffffffaa', fontSize: 20 },
+  vacioSub: { color: '#ffffffaa', fontSize: 14, marginTop: 8 },
   alarmaCard: {
     backgroundColor: '#ffffff0d', borderRadius: 16, padding: 20,
     flexDirection: 'row', alignItems: 'center',
     borderWidth: 1, borderColor: '#ffffff11',
   },
-  alarmaCardInactiva: { opacity: 0.4 },
+  alarmaCardInactiva: { backgroundColor: '#ffffff05' },
   alarmaInfo: { flex: 1 },
   alarmaHoraRow: { flexDirection: 'row', alignItems: 'baseline', gap: 10 },
   alarmaHora: { fontSize: 48, fontWeight: '200', color: '#fff', letterSpacing: 2 },
-  alarmaHoraInactiva: { color: '#ffffff66' },
+  alarmaHoraInactiva: { color: '#ffffffaa' },
   alarmaEn: { color: '#4FC3F7', fontSize: 13 },
   alarmaLabel: { color: '#ffffffcc', fontSize: 16, marginTop: 4, fontWeight: '500' },
-  alarmaMetadata: { color: '#ffffff44', fontSize: 12, marginTop: 3 },
+  alarmaMetadata: { color: '#ffffffaa', fontSize: 12, marginTop: 3 },
   alarmaAcciones: { flexDirection: 'row', alignItems: 'center', gap: 16 },
   toggleBtn: {
-    paddingHorizontal: 16, paddingVertical: 10,
+    minHeight: 44, justifyContent: 'center', paddingHorizontal: 16,
     backgroundColor: '#ffffff11', borderRadius: 24,
     borderWidth: 1, borderColor: '#ffffff22',
   },
   toggleBtnActivo: { backgroundColor: '#4FC3F722', borderColor: '#4FC3F7' },
-  toggleBtnText: { color: '#ffffff66', fontWeight: '700', fontSize: 14 },
+  toggleBtnText: { color: '#ffffffaa', fontWeight: '700', fontSize: 14 },
   toggleBtnTextActivo: { color: '#4FC3F7' },
-  eliminarBtn: { fontSize: 24 },
+  eliminarBtn: { fontSize: 24, color: '#ffffffcc' },
+  iconoBtn: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+
+  aviso: { color: '#ffffffaa', fontSize: 14, lineHeight: 20, textAlign: 'center', marginBottom: 20 },
+  error: { color: '#FF8A80', fontSize: 15, textAlign: 'center' },
+  perdida: {
+    flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12, padding: 16,
+    borderRadius: 16, borderWidth: 1, borderColor: '#FFB74D', backgroundColor: '#FFB74D14',
+  },
+  perdidaTexto: { color: '#FFE0B2', fontSize: 15, lineHeight: 21, flexGrow: 1, flexShrink: 1, flexBasis: 220 },
+  perdidaBtn: { paddingHorizontal: 16, paddingVertical: 12, borderRadius: 24, borderWidth: 1, borderColor: '#FFB74D' },
+  perdidaBtnTexto: { color: '#FFE0B2', fontWeight: '600' },
 
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.85)', justifyContent: 'flex-end' },
   modalScroll: { justifyContent: 'flex-end' },
@@ -448,7 +467,7 @@ const styles = StyleSheet.create({
   selectorValor: { fontSize: 54, fontWeight: '200', color: '#fff', minWidth: 76, textAlign: 'center' },
   selectorDos: { fontSize: 54, fontWeight: '200', color: '#fff', marginTop: -8 },
 
-  secLabel: { color: '#ffffff55', fontSize: 12, letterSpacing: 1, marginBottom: 10, marginTop: 4, textTransform: 'uppercase' },
+  secLabel: { color: '#ffffffaa', fontSize: 12, letterSpacing: 1, marginBottom: 10, marginTop: 4, textTransform: 'uppercase' },
   labelsRapidos: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 10 },
   labelChip: {
     paddingHorizontal: 12, paddingVertical: 8,
@@ -456,7 +475,7 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: '#ffffff1a',
   },
   labelChipActivo: { backgroundColor: '#4FC3F722', borderColor: '#4FC3F7' },
-  labelChipText: { color: '#ffffff88', fontSize: 13 },
+  labelChipText: { color: '#ffffffaa', fontSize: 13 },
   labelChipTextActivo: { color: '#4FC3F7' },
   labelInput: {
     backgroundColor: '#ffffff0d', borderRadius: 12, padding: 14,
@@ -471,7 +490,7 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: '#ffffff1a',
   },
   repBtnActivo: { backgroundColor: '#4FC3F722', borderColor: '#4FC3F7' },
-  repBtnText: { color: '#ffffff66', fontSize: 13 },
+  repBtnText: { color: '#ffffffaa', fontSize: 13 },
   repBtnTextActivo: { color: '#4FC3F7', fontWeight: '600' },
 
   sonidosRow: { flexDirection: 'row', gap: 8, marginBottom: 24 },
@@ -481,7 +500,7 @@ const styles = StyleSheet.create({
     alignItems: 'center', borderWidth: 1, borderColor: '#ffffff1a',
   },
   sonidoBtnActivo: { backgroundColor: '#4FC3F722', borderColor: '#4FC3F7' },
-  sonidoBtnText: { color: '#ffffff66', fontSize: 13 },
+  sonidoBtnText: { color: '#ffffffaa', fontSize: 13 },
   sonidoBtnTextActivo: { color: '#4FC3F7' },
 
   modalBotones: { flexDirection: 'row', gap: 12 },
@@ -490,16 +509,16 @@ const styles = StyleSheet.create({
     backgroundColor: '#ffffff0d', alignItems: 'center',
     borderWidth: 1, borderColor: '#ffffff1a',
   },
-  modalBtnCancelarText: { color: '#ffffff66', fontSize: 16 },
+  modalBtnCancelarText: { color: '#ffffffaa', fontSize: 16 },
   modalBtnGuardar: {
     flex: 1, paddingVertical: 16, borderRadius: 12,
     backgroundColor: '#4FC3F7', alignItems: 'center',
   },
   modalBtnGuardarText: { color: '#000', fontWeight: '700', fontSize: 16 },
 
+  fondo: { flex: 1, backgroundColor: '#050510' },
   alarmaDisparando: {
-    flex: 1, backgroundColor: '#050510',
-    alignItems: 'center', justifyContent: 'center', gap: 16, padding: 40,
+    flexGrow: 1, alignItems: 'center', justifyContent: 'center', gap: 16, padding: 40,
   },
   alarmaDisparandoEmoji: { fontSize: 100 },
   alarmaDisparandoHora: { fontSize: 88, fontWeight: '100', color: '#fff', letterSpacing: 6 },
@@ -509,7 +528,7 @@ const styles = StyleSheet.create({
     paddingVertical: 18, borderRadius: 50, alignItems: 'center',
     backgroundColor: '#ffffff11', borderWidth: 1, borderColor: '#ffffff33',
   },
-  snoozeBtnText: { color: '#ffffff88', fontSize: 20 },
+  snoozeBtnText: { color: '#ffffffaa', fontSize: 20 },
   apagarBtn: {
     paddingVertical: 20, borderRadius: 50, alignItems: 'center',
     backgroundColor: '#4FC3F7',
@@ -518,11 +537,11 @@ const styles = StyleSheet.create({
 
   snoozeEmoji: { fontSize: 80, marginBottom: 8 },
   snoozeTexto: { fontSize: 36, color: '#fff', fontWeight: '200' },
-  snoozeSub: { fontSize: 20, color: '#ffffff66' },
+  snoozeSub: { fontSize: 20, color: '#ffffffaa' },
   cancelarSnoozeBtn: {
     marginTop: 40, paddingHorizontal: 40, paddingVertical: 16,
     backgroundColor: '#ffffff11', borderRadius: 40,
     borderWidth: 1, borderColor: '#ffffff33',
   },
-  cancelarSnoozeBtnText: { color: '#ffffff88', fontSize: 18 },
+  cancelarSnoozeBtnText: { color: '#ffffffaa', fontSize: 18 },
 });
